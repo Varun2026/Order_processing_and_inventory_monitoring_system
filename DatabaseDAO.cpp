@@ -1,287 +1,146 @@
 #include "DatabaseDAO.h"
 #include <mysql/mysql.h>
-#include <iostream>
-#include <cstring>
+#include <sstream>
 #include <stdexcept>
 
-// Small RAII wrapper around MYSQL_STMT so every prepared statement is
-// closed automatically, even on exceptions.
-namespace {
-class Stmt {
-public:
-    Stmt(MYSQL* conn, const std::string& sql) {
-        stmt_ = mysql_stmt_init(conn);
-        if (!stmt_) throw std::runtime_error("mysql_stmt_init failed");
-        if (mysql_stmt_prepare(stmt_, sql.c_str(), sql.size()) != 0) {
-            std::string err = mysql_stmt_error(stmt_);
-            mysql_stmt_close(stmt_);
-            throw std::runtime_error("mysql_stmt_prepare failed: " + err);
-        }
-    }
-    ~Stmt() { if (stmt_) mysql_stmt_close(stmt_); }
-    MYSQL_STMT* raw() { return stmt_; }
-
-    Stmt(const Stmt&) = delete;
-    Stmt& operator=(const Stmt&) = delete;
-
-private:
-    MYSQL_STMT* stmt_ = nullptr;
-};
-} // namespace
+static void checkErr(MYSQL* conn, const std::string& context) {
+    std::string err = mysql_error(conn);
+    if (!err.empty()) throw std::runtime_error(context + ": " + err);
+}
 
 std::optional<User> DatabaseDAO::findUserByUsername(const std::string& username) {
-    PooledConnection conn(pool_);
-    Stmt stmt(conn.get(), "SELECT id, username, role FROM users WHERE username = ?");
+    PooledConnection pc(pool_);
+    MYSQL* conn = pc.get();
 
-    MYSQL_BIND bind[1] = {};
-    unsigned long unameLen = username.size();
-    bind[0].buffer_type = MYSQL_TYPE_STRING;
-    bind[0].buffer = const_cast<char*>(username.c_str());
-    bind[0].buffer_length = unameLen;
-    bind[0].length = &unameLen;
+    char escaped[256];
+    mysql_real_escape_string(conn, escaped, username.c_str(), username.size());
 
-    if (mysql_stmt_bind_param(stmt.raw(), bind) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
-    if (mysql_stmt_execute(stmt.raw()) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
+    std::ostringstream q;
+    q << "SELECT id, username, role FROM users WHERE username = '" << escaped << "'";
+    if (mysql_query(conn, q.str().c_str())) { checkErr(conn, "findUserByUsername"); return std::nullopt; }
 
-    int64_t id;
-    char unameBuf[256] = {};
-    char roleBuf[64] = {};
-    unsigned long unameOutLen = 0, roleOutLen = 0;
-
-    MYSQL_BIND resultBind[3] = {};
-    resultBind[0].buffer_type = MYSQL_TYPE_LONGLONG;
-    resultBind[0].buffer = &id;
-
-    resultBind[1].buffer_type = MYSQL_TYPE_STRING;
-    resultBind[1].buffer = unameBuf;
-    resultBind[1].buffer_length = sizeof(unameBuf);
-    resultBind[1].length = &unameOutLen;
-
-    resultBind[2].buffer_type = MYSQL_TYPE_STRING;
-    resultBind[2].buffer = roleBuf;
-    resultBind[2].buffer_length = sizeof(roleBuf);
-    resultBind[2].length = &roleOutLen;
-
-    if (mysql_stmt_bind_result(stmt.raw(), resultBind) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
-
-    if (mysql_stmt_fetch(stmt.raw()) != 0) {
-        return std::nullopt; // no row (MYSQL_NO_DATA) or a fetch error
-    }
+    MYSQL_RES* res = mysql_store_result(conn);
+    if (!res) return std::nullopt;
+    MYSQL_ROW row = mysql_fetch_row(res);
+    if (!row) { mysql_free_result(res); return std::nullopt; }
 
     User user;
-    user.id = id;
-    user.username = std::string(unameBuf, unameOutLen);
-    user.role = roleFromString(std::string(roleBuf, roleOutLen));
+    user.id = std::stoll(row[0]);
+    user.username = row[1];
+    user.role = roleFromString(row[2]);
     user.authenticated = true;
+    mysql_free_result(res);
     return user;
 }
 
 void DatabaseDAO::writeAuditLog(const std::string& username, const std::string& action, const std::string& result) {
-    PooledConnection conn(pool_);
-    Stmt stmt(conn.get(),
-        "INSERT INTO audit_log (username, action, result, created_at) VALUES (?, ?, ?, NOW())");
+    PooledConnection pc(pool_);
+    MYSQL* conn = pc.get();
 
-    MYSQL_BIND bind[3] = {};
-    unsigned long uLen = username.size(), aLen = action.size(), rLen = result.size();
+    char u[256], a[256], r[64];
+    mysql_real_escape_string(conn, u, username.c_str(), username.size());
+    mysql_real_escape_string(conn, a, action.c_str(), action.size());
+    mysql_real_escape_string(conn, r, result.c_str(), result.size());
 
-    bind[0] = {}; bind[0].buffer_type = MYSQL_TYPE_STRING;
-    bind[0].buffer = const_cast<char*>(username.c_str()); bind[0].buffer_length = uLen; bind[0].length = &uLen;
-
-    bind[1] = {}; bind[1].buffer_type = MYSQL_TYPE_STRING;
-    bind[1].buffer = const_cast<char*>(action.c_str()); bind[1].buffer_length = aLen; bind[1].length = &aLen;
-
-    bind[2] = {}; bind[2].buffer_type = MYSQL_TYPE_STRING;
-    bind[2].buffer = const_cast<char*>(result.c_str()); bind[2].buffer_length = rLen; bind[2].length = &rLen;
-
-    if (mysql_stmt_bind_param(stmt.raw(), bind) != 0 || mysql_stmt_execute(stmt.raw()) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
+    std::ostringstream q;
+    q << "INSERT INTO audit_log (username, action, result, created_at) VALUES ('"
+      << u << "', '" << a << "', '" << r << "', NOW())";
+    mysql_query(conn, q.str().c_str());
 }
 
 int DatabaseDAO::getStock(int itemId) {
-    PooledConnection conn(pool_);
-    Stmt stmt(conn.get(), "SELECT stock_qty FROM inventory WHERE item_id = ?");
+    PooledConnection pc(pool_);
+    MYSQL* conn = pc.get();
 
-    MYSQL_BIND bind[1] = {};
-    bind[0].buffer_type = MYSQL_TYPE_LONG;
-    bind[0].buffer = &itemId;
+    std::ostringstream q;
+    q << "SELECT stock_qty FROM inventory WHERE item_id = " << itemId;
+    if (mysql_query(conn, q.str().c_str())) return -1;
 
-    if (mysql_stmt_bind_param(stmt.raw(), bind) != 0 || mysql_stmt_execute(stmt.raw()) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
-
-    int stockQty = -1;
-    MYSQL_BIND resultBind[1] = {};
-    resultBind[0].buffer_type = MYSQL_TYPE_LONG;
-    resultBind[0].buffer = &stockQty;
-
-    if (mysql_stmt_bind_result(stmt.raw(), resultBind) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
-    if (mysql_stmt_fetch(stmt.raw()) != 0) {
-        return -1; // not found
-    }
-    return stockQty;
+    MYSQL_RES* res = mysql_store_result(conn);
+    if (!res) return -1;
+    MYSQL_ROW row = mysql_fetch_row(res);
+    int stock = row ? std::stoi(row[0]) : -1;
+    mysql_free_result(res);
+    return stock;
 }
 
 bool DatabaseDAO::deductStock(int itemId, int qty) {
-    PooledConnection conn(pool_);
-    MYSQL* raw = conn.get();
+    PooledConnection pc(pool_);
+    MYSQL* conn = pc.get();
 
-    // Conditional UPDATE: only succeeds if enough stock is available.
-    // Combined with InnoDB row-level locking, this is what prevents two
-    // concurrent worker threads from both deducting the last unit of stock.
-    if (mysql_query(raw, "START TRANSACTION") != 0) {
-        throw std::runtime_error(mysql_error(raw));
-    }
+    std::ostringstream q;
+    q << "UPDATE inventory SET stock_qty = stock_qty - " << qty
+      << " WHERE item_id = " << itemId << " AND stock_qty >= " << qty;
+    if (mysql_query(conn, q.str().c_str())) return false;
 
-    try {
-        Stmt stmt(raw,
-            "UPDATE inventory SET stock_qty = stock_qty - ? "
-            "WHERE item_id = ? AND stock_qty >= ?");
-
-        MYSQL_BIND bind[3] = {};
-        bind[0].buffer_type = MYSQL_TYPE_LONG; bind[0].buffer = &qty;
-        bind[1].buffer_type = MYSQL_TYPE_LONG; bind[1].buffer = &itemId;
-        bind[2].buffer_type = MYSQL_TYPE_LONG; bind[2].buffer = &qty;
-
-        if (mysql_stmt_bind_param(stmt.raw(), bind) != 0 || mysql_stmt_execute(stmt.raw()) != 0) {
-            throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-        }
-
-        bool success = mysql_stmt_affected_rows(stmt.raw()) > 0;
-        if (success) {
-            mysql_query(raw, "COMMIT");
-        } else {
-            mysql_query(raw, "ROLLBACK");
-        }
-        return success;
-    } catch (...) {
-        mysql_query(raw, "ROLLBACK");
-        throw;
-    }
+    return mysql_affected_rows(conn) > 0;
 }
 
 void DatabaseDAO::addStock(int itemId, int qty) {
-    PooledConnection conn(pool_);
-    Stmt stmt(conn.get(), "UPDATE inventory SET stock_qty = stock_qty + ? WHERE item_id = ?");
+    PooledConnection pc(pool_);
+    MYSQL* conn = pc.get();
 
-    MYSQL_BIND bind[2] = {};
-    bind[0].buffer_type = MYSQL_TYPE_LONG; bind[0].buffer = &qty;
-    bind[1].buffer_type = MYSQL_TYPE_LONG; bind[1].buffer = &itemId;
-
-    if (mysql_stmt_bind_param(stmt.raw(), bind) != 0 || mysql_stmt_execute(stmt.raw()) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
+    std::ostringstream q;
+    q << "UPDATE inventory SET stock_qty = stock_qty + " << qty
+      << " WHERE item_id = " << itemId;
+    mysql_query(conn, q.str().c_str());
 }
 
 long long DatabaseDAO::insertOrder(const Order& order) {
-    PooledConnection conn(pool_);
-    Stmt stmt(conn.get(),
-        "INSERT INTO orders (item_id, qty, requested_by, status, created_at) "
-        "VALUES (?, ?, ?, ?, NOW())");
+    PooledConnection pc(pool_);
+    MYSQL* conn = pc.get();
 
-    int itemId = order.itemId;
-    int qty = order.qty;
-    std::string requestedBy = order.requestedBy;
-    std::string status = orderStatusToString(order.status);
-    unsigned long rbLen = requestedBy.size(), stLen = status.size();
+    char rb[256];
+    mysql_real_escape_string(conn, rb, order.requestedBy.c_str(), order.requestedBy.size());
 
-    MYSQL_BIND bind[4] = {};
-    bind[0].buffer_type = MYSQL_TYPE_LONG; bind[0].buffer = &itemId;
-    bind[1].buffer_type = MYSQL_TYPE_LONG; bind[1].buffer = &qty;
-    bind[2].buffer_type = MYSQL_TYPE_STRING;
-    bind[2].buffer = const_cast<char*>(requestedBy.c_str());
-    bind[2].buffer_length = rbLen; bind[2].length = &rbLen;
-    bind[3].buffer_type = MYSQL_TYPE_STRING;
-    bind[3].buffer = const_cast<char*>(status.c_str());
-    bind[3].buffer_length = stLen; bind[3].length = &stLen;
+    std::ostringstream q;
+    q << "INSERT INTO orders (item_id, qty, requested_by, status, created_at) VALUES ("
+      << order.itemId << ", " << order.qty << ", '" << rb << "', '"
+      << orderStatusToString(order.status) << "', NOW())";
 
-    if (mysql_stmt_bind_param(stmt.raw(), bind) != 0 || mysql_stmt_execute(stmt.raw()) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
-
-    return static_cast<long long>(mysql_stmt_insert_id(stmt.raw()));
+    if (mysql_query(conn, q.str().c_str())) { checkErr(conn, "insertOrder"); return -1; }
+    return static_cast<long long>(mysql_insert_id(conn));
 }
 
 void DatabaseDAO::updateOrderStatus(long long orderId, OrderStatus status) {
-    PooledConnection conn(pool_);
-    Stmt stmt(conn.get(), "UPDATE orders SET status = ? WHERE id = ?");
+    PooledConnection pc(pool_);
+    MYSQL* conn = pc.get();
 
-    std::string statusStr = orderStatusToString(status);
-    unsigned long stLen = statusStr.size();
-
-    MYSQL_BIND bind[2] = {};
-    bind[0].buffer_type = MYSQL_TYPE_STRING;
-    bind[0].buffer = const_cast<char*>(statusStr.c_str());
-    bind[0].buffer_length = stLen; bind[0].length = &stLen;
-    bind[1].buffer_type = MYSQL_TYPE_LONGLONG; bind[1].buffer = &orderId;
-
-    if (mysql_stmt_bind_param(stmt.raw(), bind) != 0 || mysql_stmt_execute(stmt.raw()) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
+    std::ostringstream q;
+    q << "UPDATE orders SET status = '" << orderStatusToString(status)
+      << "' WHERE id = " << orderId;
+    mysql_query(conn, q.str().c_str());
 }
 
 std::vector<Order> DatabaseDAO::queryOrders(const std::string& fromDate, const std::string& toDate) {
-    PooledConnection conn(pool_);
-    Stmt stmt(conn.get(),
-        "SELECT id, item_id, qty, requested_by, status, created_at FROM orders "
-        "WHERE created_at BETWEEN ? AND ? ORDER BY created_at ASC");
+    PooledConnection pc(pool_);
+    MYSQL* conn = pc.get();
 
-    unsigned long fromLen = fromDate.size(), toLen = toDate.size();
-    MYSQL_BIND bind[2] = {};
-    bind[0].buffer_type = MYSQL_TYPE_STRING;
-    bind[0].buffer = const_cast<char*>(fromDate.c_str());
-    bind[0].buffer_length = fromLen; bind[0].length = &fromLen;
-    bind[1].buffer_type = MYSQL_TYPE_STRING;
-    bind[1].buffer = const_cast<char*>(toDate.c_str());
-    bind[1].buffer_length = toLen; bind[1].length = &toLen;
+    char f[64], t[64];
+    mysql_real_escape_string(conn, f, fromDate.c_str(), fromDate.size());
+    mysql_real_escape_string(conn, t, toDate.c_str(), toDate.size());
 
-    if (mysql_stmt_bind_param(stmt.raw(), bind) != 0 || mysql_stmt_execute(stmt.raw()) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
+    std::ostringstream q;
+    q << "SELECT id, item_id, qty, requested_by, status, created_at FROM orders "
+      << "WHERE created_at BETWEEN '" << f << "' AND '" << t << "' ORDER BY created_at ASC";
 
-    int64_t id; int itemId, qty;
-    char requestedByBuf[256] = {}, statusBuf[64] = {}, createdAtBuf[64] = {};
-    unsigned long rbOutLen = 0, stOutLen = 0, caOutLen = 0;
+    std::vector<Order> orders;
+    if (mysql_query(conn, q.str().c_str())) { checkErr(conn, "queryOrders"); return orders; }
 
-    MYSQL_BIND resultBind[6] = {};
-    resultBind[0].buffer_type = MYSQL_TYPE_LONGLONG; resultBind[0].buffer = &id;
-    resultBind[1].buffer_type = MYSQL_TYPE_LONG; resultBind[1].buffer = &itemId;
-    resultBind[2].buffer_type = MYSQL_TYPE_LONG; resultBind[2].buffer = &qty;
-    resultBind[3].buffer_type = MYSQL_TYPE_STRING;
-    resultBind[3].buffer = requestedByBuf; resultBind[3].buffer_length = sizeof(requestedByBuf);
-    resultBind[3].length = &rbOutLen;
-    resultBind[4].buffer_type = MYSQL_TYPE_STRING;
-    resultBind[4].buffer = statusBuf; resultBind[4].buffer_length = sizeof(statusBuf);
-    resultBind[4].length = &stOutLen;
-    resultBind[5].buffer_type = MYSQL_TYPE_STRING;
-    resultBind[5].buffer = createdAtBuf; resultBind[5].buffer_length = sizeof(createdAtBuf);
-    resultBind[5].length = &caOutLen;
+    MYSQL_RES* res = mysql_store_result(conn);
+    if (!res) return orders;
 
-    if (mysql_stmt_bind_result(stmt.raw(), resultBind) != 0) {
-        throw std::runtime_error(mysql_stmt_error(stmt.raw()));
-    }
-
-    // Buffer the full result set client-side so we can iterate with fetch().
-    mysql_stmt_store_result(stmt.raw());
-
-    std::vector<Order> orderList;
-    while (mysql_stmt_fetch(stmt.raw()) == 0) {
+    MYSQL_ROW row;
+    while ((row = mysql_fetch_row(res)) != nullptr) {
         Order o;
-        o.id = id;
-        o.itemId = itemId;
-        o.qty = qty;
-        o.requestedBy = std::string(requestedByBuf, rbOutLen);
-        o.status = orderStatusFromString(std::string(statusBuf, stOutLen));
-        o.createdAt = std::string(createdAtBuf, caOutLen);
-        orderList.push_back(o);
+        o.id = std::stoll(row[0]);
+        o.itemId = std::stoi(row[1]);
+        o.qty = std::stoi(row[2]);
+        o.requestedBy = row[3];
+        o.status = orderStatusFromString(row[4]);
+        o.createdAt = row[5];
+        orders.push_back(o);
     }
-    return orderList;
+    mysql_free_result(res);
+    return orders;
 }
